@@ -1,0 +1,75 @@
+name: Build Dinux Android ISO
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-dinux.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bc bison flex libssl-dev libelf-dev cpio grub-pc-bin grub-common xorriso wget
+
+      - name: Configure and build Android Kernel (Dinux)
+        run: |
+          sed -i 's/^EXTRAVERSION =.*/EXTRAVERSION = -dinux/' Makefile
+          make x86_64_defconfig
+          if [ -f android/configs/android-base.config ]; then
+            ./scripts/kconfig/merge_config.sh -m .config android/configs/android-base.config
+          fi
+          ./scripts/config --enable CONFIG_ANDROID --enable CONFIG_ANDROID_BINDER_IPC --enable CONFIG_ANDROID_BINDERFS --enable CONFIG_MEMFD_CREATE
+          make olddefconfig
+          make -j$(nproc) bzImage
+
+      - name: Build RootFS & Bootable ISO
+        run: |
+          mkdir -p rootfs/{bin,dev,proc,sys}
+          wget -O rootfs/bin/busybox https://busybox.net
+          chmod +x rootfs/bin/busybox
+          for cmd in sh ls cat echo mount uname ps dmesg; do ln -s busybox rootfs/bin/$cmd; done
+
+          cat << 'EOF' > rootfs/init
+          #!/bin/sh
+          mount -t proc none /proc
+          mount -t sysfs none /sys
+          echo "======================================"
+          echo "   Welcome to DINUX Android Kernel!   "
+          echo "======================================"
+          uname -a
+          exec /bin/sh
+          EOF
+          chmod +x rootfs/init
+
+          cd rootfs && find . -print0 | cpio --null -ov --format=newc | gzip -9 > ../initramfs.img && cd ..
+
+          mkdir -p iso/boot/grub
+          cp arch/x86/boot/bzImage iso/boot/vmlinuz-dinux
+          cp initramfs.img iso/boot/initramfs.img
+
+          cat << 'EOF' > iso/boot/grub/grub.cfg
+          set timeout=3
+          set default=0
+          menuentry "Dinux Android OS (x86_64)" {
+              linux /boot/vmlinuz-dinux console=tty0 console=ttyS0
+              initrd /boot/initramfs.img
+          }
+          EOF
+
+          grub-mkrescue -o dinux.iso iso
+
+      - name: Upload Dinux ISO
+        uses: actions/upload-artifact@v4
+        with:
+          name: dinux-android-iso
+          path: dinux.iso
